@@ -18,7 +18,8 @@ using namespace audio_driver;
 //  1) ZUGANGSDATEN: stehen in der Datei secrets.h (gleicher Ordner wie diese Datei)
 // ====================================================================
 #include "secrets.h"         // WLAN_SSID, WLAN_PASSWORT, MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASS, MQTT_CLIENT_ID,
-                             // MQTT_TOPIC, MQTT_TOPIC_PROGRESS, MQTT_TOPIC_START, MQTT_TOPIC_FAILED (neu, bitte secrets.h ergaenzen!)
+                             // MQTT_TOPIC, MQTT_TOPIC_PROGRESS, MQTT_TOPIC_START, MQTT_TOPIC_FAILED,
+                             // MQTT_TOPIC_DONE, MQTT_TOPIC_TOTAL (neu, bitte secrets.h ergaenzen!)
 
 // ====================================================================
 //  2) DISPLAY-BESCHREIBUNG (identisch zu deinem funktionierenden Test)
@@ -127,6 +128,10 @@ uint32_t endTimeMs = 0;              // Zeitpunkt (millis), an dem der Countdown
 bool fireworksPending = false;       // true = beim naechsten Durchlauf Feuerwerk zeigen
 bool alarmPending = false;           // true = Countdown ist abgelaufen, Bildschirm blinken lassen
 bool finalePending = false;          // true = alle Aufgaben erledigt: grosses Feuerwerk, danach Reset
+bool mqttTaskResetPending = false;   // true = MQTT_TOPIC muss bald wieder auf "0" gesetzt werden (Impuls statt Dauersignal)
+uint32_t mqttTaskResetAt = 0;        // Zeitpunkt (millis), zu dem die "0" gesendet werden soll
+bool mqttFailedResetPending = false; // true = MQTT_TOPIC_FAILED muss bald wieder auf "0" gesetzt werden (Impuls statt Dauersignal)
+uint32_t mqttFailedResetAt = 0;      // Zeitpunkt (millis), zu dem die "0" gesendet werden soll
 
 // Bedienelemente, auf die wir spaeter zugreifen muessen
 lv_obj_t* lblTime;                   // Grosse Zeitanzeige
@@ -272,7 +277,11 @@ void netTask(void*) {                // Dieser Task laeuft parallel zur Oberflae
       downSince = 0;
       struct tm ti;
       bool haveTime = getLocalTime(&ti, 0) && ti.tm_year > (2020 - 1900);
-      if (!haveTime && millis() - lastNtpTry > 15000) {   // Uhrzeit fehlt noch: alle 15s erneut versuchen (nicht nur einmal!)
+      // Uhrzeit fehlt noch: alle 15s erneut versuchen. Ist sie schon gesetzt: trotzdem alle paar Stunden
+      // nochmal nachfragen (Selbstheilung), falls die interne Uhr durch einen seltenen Aussetzer mal falsch
+      // laufen sollte (z.B. Zeitzonen-/Sommerzeit-Berechnung) - sonst wuerde das bis zum naechsten Neustart so bleiben.
+      uint32_t resyncInterval = haveTime ? (4UL * 60 * 60 * 1000) : 15000;
+      if (millis() - lastNtpTry > resyncInterval) {
         lastNtpTry = millis();
         configTzTime("CET-1CEST,M3.5.0,M10.5.0/3", "pool.ntp.org", "time.google.com");
       }
@@ -604,7 +613,9 @@ void tickCountdown(lv_timer_t* t) {  // Wird alle 200 ms aufgerufen
       lv_obj_set_style_text_color(lblTime, lv_palette_main(LV_PALETTE_RED), 0);
       alarmPending = true;                              // Bildschirm blinken lassen
       if (!allTasksDone()) {                            // Zeit um, aber nicht alles erledigt
-        sendMqtt(MQTT_TOPIC_FAILED, "1");               // Signal nach aussen (z.B. fuer Loxone)
+        sendMqtt(MQTT_TOPIC_FAILED, "1");               // Signal nach aussen (z.B. fuer Loxone), kurzer Impuls (siehe unten)
+        mqttFailedResetAt = millis() + 500;             // ... und in 500ms automatisch wieder auf "0" zuruecksetzen
+        mqttFailedResetPending = true;
         ringingAlarm = true;                            // Und jetzt auch hoerbar: derselbe Weckton+Bildschirm wie beim Morgenalarm,
         startSound(SND_ALARM);                          // bis "Wecker aus" gedrueckt wird
         lv_obj_remove_flag(ringOverlay, LV_OBJ_FLAG_HIDDEN);
@@ -710,12 +721,17 @@ void countTasks(int &done, int &total) {   // Zaehlt, wie viele von wie vielen A
   }
 }
 
-void sendProgress() {                // Schickt "erledigt/gesamt" an MQTT, z.B. "2/5"
+void sendProgress() {                // Schickt den Fortschritt an MQTT: als "erledigt/gesamt"-Text UND als zwei einzelne Zahlen
   int done, total;
   countTasks(done, total);
   char buf[12];
   snprintf(buf, sizeof(buf), "%d/%d", done, total);
   sendMqtt(MQTT_TOPIC_PROGRESS, buf);
+  char n[6];
+  snprintf(n, sizeof(n), "%d", done);
+  sendMqtt(MQTT_TOPIC_DONE, n);        // Nur die Anzahl erledigter Aufgaben, z.B. "2"
+  snprintf(n, sizeof(n), "%d", total);
+  sendMqtt(MQTT_TOPIC_TOTAL, n);       // Nur die maximale Anzahl Aufgaben, z.B. "5"
 }
 
 bool allTasksDone() {                // Sind alle Aufgaben abgehakt?
@@ -727,7 +743,9 @@ bool allTasksDone() {                // Sind alle Aufgaben abgehakt?
 void onTaskToggled(lv_event_t* e) {  // Haken gesetzt oder entfernt
   lv_obj_t* cb = (lv_obj_t*)lv_event_get_target(e);
   if (lv_obj_has_state(cb, LV_STATE_CHECKED)) {         // Nur beim Setzen des Hakens
-    sendMqtt(MQTT_TOPIC, "1");                          // "1" an MQTT schicken
+    sendMqtt(MQTT_TOPIC, "1");                          // "1" an MQTT schicken (kurzer Impuls, siehe unten)
+    mqttTaskResetAt = millis() + 500;                   // ... und in 500ms automatisch wieder auf "0" zuruecksetzen
+    mqttTaskResetPending = true;
     if (allTasksDone()) finalePending = true;           // Letzte Aufgabe: grosses Finale, danach Reset (Toene: siehe playFireworks)
     else { fireworksPending = true; startSound(SND_CLICK); }   // Sonst normales Feuerwerk mit kurzem Klick
   }
@@ -771,6 +789,7 @@ void onAddConfirm(lv_event_t* e) {   // "Hinzufuegen" oder Haken auf der Tastatu
       taskCount++;
       saveTasks();
       rebuildTaskList();                // Statt nur anzuhaengen: komplett neu aufbauen, damit der Neustart-Button am Ende bleibt
+      sendProgress();                   // Neue Gesamtanzahl gleich an MQTT melden
     }
   }
   closeAddPanel();
@@ -843,6 +862,7 @@ void deleteTask(int idx) {           // Aufgabe entfernen, restliche ruecken nac
   taskCount--;
   saveTasks();
   rebuildTaskList();
+  sendProgress();                      // Neue Gesamtanzahl gleich an MQTT melden
 }
 
 void closeManagePanel() {            // Fenster "Aufgaben verwalten" schliessen
@@ -1501,6 +1521,14 @@ void loop() {
   if (fireworksPending) {                       // Aufgabe erledigt: Feuerwerk/Dino zeigen
     fireworksPending = false;
     playCelebration(false);
+  }
+  if (mqttTaskResetPending && (int32_t)(millis() - mqttTaskResetAt) >= 0) {   // 500ms nach der "1": wieder auf "0" zuruecksetzen
+    mqttTaskResetPending = false;
+    sendMqtt(MQTT_TOPIC, "0");
+  }
+  if (mqttFailedResetPending && (int32_t)(millis() - mqttFailedResetAt) >= 0) {   // dasselbe fuer MQTT_TOPIC_FAILED
+    mqttFailedResetPending = false;
+    sendMqtt(MQTT_TOPIC_FAILED, "0");
   }
   delay(5);
 }
