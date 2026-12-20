@@ -151,6 +151,8 @@ lv_obj_t* idleTime;                  // Uhrzeit im Ruhebildschirm
 lv_obj_t* idleDate;                  // Datum im Ruhebildschirm
 lv_obj_t* ringOverlay;                // Vollbild-Anzeige, solange der Wecker klingelt
 bool ringingAlarm = false;            // true = der Wecker klingelt gerade
+uint32_t ringStartMs = 0;             // Zeitpunkt (millis), seit dem aktuell geklingelt wird
+const uint32_t RING_TIMEOUT_MS = 15UL * 60UL * 1000UL;   // Nach 15 Minuten klingelt der Ton automatisch nicht mehr
 
 // ---------- Lautsprecher (ES8311-Chip auf dem Board) ----------
 const int PIN_I2C_SDA = 16;          // I2C-Datenleitung, geteilt mit dem Touchscreen
@@ -617,6 +619,7 @@ void tickCountdown(lv_timer_t* t) {  // Wird alle 200 ms aufgerufen
         mqttFailedResetAt = millis() + 500;             // ... und in 500ms automatisch wieder auf "0" zuruecksetzen
         mqttFailedResetPending = true;
         ringingAlarm = true;                            // Und jetzt auch hoerbar: derselbe Weckton+Bildschirm wie beim Morgenalarm,
+        ringStartMs = millis();                         // (stoppt automatisch nach RING_TIMEOUT_MS, siehe tickNet())
         startSound(SND_ALARM);                          // bis "Wecker aus" gedrueckt wird
         lv_obj_remove_flag(ringOverlay, LV_OBJ_FLAG_HIDDEN);
       }
@@ -650,10 +653,14 @@ void onIdleTap(lv_event_t* e) {      // Tipp auf den Ruhebildschirm: nur aufweck
   wakeFromIdle();
 }
 
-void onAlarmOffBtn(lv_event_t* e) {  // "Wecker aus" gedrueckt: Klingeln stoppen
+void stopRinging() {                 // Klingeln beenden (manuell per Button oder automatisch nach Timeout)
   ringingAlarm = false;
   soundMode = SND_NONE;
   lv_obj_add_flag(ringOverlay, LV_OBJ_FLAG_HIDDEN);
+}
+
+void onAlarmOffBtn(lv_event_t* e) {  // "Wecker aus" gedrueckt: Klingeln stoppen
+  stopRinging();
 }
 
 void startRoutineFromAlarm() {       // Wecker hat ausgeloest: Routine automatisch starten
@@ -666,6 +673,7 @@ void startRoutineFromAlarm() {       // Wecker hat ausgeloest: Routine automatis
   updateStartButton();
   tft.setBrightness(brightness);                        // Falls das Display gedimmt war
   ringingAlarm = true;                                  // Klingel-Bildschirm einblenden und Ton starten
+  ringStartMs = millis();                               // (stoppt automatisch nach RING_TIMEOUT_MS, siehe tickNet())
   startSound(SND_ALARM);
   lv_obj_remove_flag(ringOverlay, LV_OBJ_FLAG_HIDDEN);
 }
@@ -697,6 +705,10 @@ void tickNet(lv_timer_t* t) {        // Wird jede Sekunde aufgerufen: Uhrzeit, W
     if (timeOk) lv_label_set_text_fmt(idleDate, "%s\n%02d.%02d.%04d", dayNames[ti.tm_wday],
                                       ti.tm_mday, ti.tm_mon + 1, ti.tm_year + 1900);
     showIdle();
+  }
+
+  if (ringingAlarm && (uint32_t)(millis() - ringStartMs) > RING_TIMEOUT_MS) {   // Nach 15 Min automatisch stoppen
+    stopRinging();
   }
 
   if (timeOk && alarmOn) {                              // Wecker pruefen
