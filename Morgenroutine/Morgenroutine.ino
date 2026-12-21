@@ -1,4 +1,5 @@
 // ====================================================================
+//  ESP32wecker v1.2.0
 //  Morgenroutine: Countdown + Aufgaben + Feuerwerk + MQTT
 //  Board: ESP32-S3 2.8" (ES3C28P), Bibliotheken: LovyanGFX, LVGL 9.x, PubSubClient
 // ====================================================================
@@ -13,13 +14,14 @@
 #include <ESP_I2S.h>         // Spielt den Ton ab (fest im ESP32-Paket enthalten)
 #include "AudioBoard.h"      // Bibliothek "arduino-audio-driver": initialisiert den Audio-Chip (ES8311) ueber I2C
 using namespace audio_driver;
+#include <ArduinoOTA.h>      // Firmware-Updates uebers Netzwerk statt USB-Kabel (fest im ESP32-Paket enthalten)
 
 // ====================================================================
 //  1) ZUGANGSDATEN: stehen in der Datei secrets.h (gleicher Ordner wie diese Datei)
 // ====================================================================
 #include "secrets.h"         // WLAN_SSID, WLAN_PASSWORT, MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASS, MQTT_CLIENT_ID,
                              // MQTT_TOPIC, MQTT_TOPIC_PROGRESS, MQTT_TOPIC_START, MQTT_TOPIC_FAILED,
-                             // MQTT_TOPIC_DONE, MQTT_TOPIC_TOTAL (neu, bitte secrets.h ergaenzen!)
+                             // MQTT_TOPIC_DONE, MQTT_TOPIC_TOTAL, OTA_PASSWORT (neu, bitte secrets.h ergaenzen!)
 
 // ====================================================================
 //  2) DISPLAY-BESCHREIBUNG (identisch zu deinem funktionierenden Test)
@@ -120,7 +122,7 @@ const uint32_t IDLE_MS = 15UL * 60UL * 1000UL;   // Nach 15 Minuten ohne Beruehr
 const int IDLE_BRIGHTNESS = 30;      // Helligkeit im Ruhebildschirm (0..255)
 bool idleActive = false;             // Ist der Ruhebildschirm gerade sichtbar?
 
-enum State { IDLE, RUNNING, PAUSED, FINISHED };  // Zustaende des Countdowns
+enum State { IDLE, RUNNING, PAUSED, FINISHED };  // Zustaende des Countdowns (PAUSED = manuell gestoppt, kein echtes Pausieren/Fortsetzen)
 State state = IDLE;                  // Aktueller Zustand
 uint32_t remainingMs = 0;            // Verbleibende Zeit in Millisekunden
 uint32_t endTimeMs = 0;              // Zeitpunkt (millis), an dem der Countdown ablaeuft
@@ -266,12 +268,18 @@ void netTask(void*) {                // Dieser Task laeuft parallel zur Oberflae
   mqtt.setServer(MQTT_HOST, MQTT_PORT);   // Broker festlegen
   mqtt.setSocketTimeout(2);          // Nach 2 Sekunden aufgeben, wenn der Broker nicht antwortet
   mqtt.setCallback(onMqttMessage);   // Ankommende Nachrichten an diese Funktion weiterleiten
+
+  ArduinoOTA.setHostname("esp32wecker");   // Erscheint in der Arduino-IDE unter Werkzeuge -> Port -> Netzwerk
+  ArduinoOTA.setPassword(OTA_PASSWORT);    // Aus secrets.h: schuetzt vor ungewolltem Ueberschreiben im Heimnetz
+  ArduinoOTA.begin();                      // Lauscht ab jetzt im Hintergrund auf Firmware-Updates uebers Netzwerk
+
   uint32_t lastTry = 0;              // Wann wir zuletzt versucht haben, den Broker zu erreichen
   uint32_t lastNtpTry = 0;           // Wann wir zuletzt versucht haben, die Uhrzeit zu holen
   uint32_t lastWifiRetry = 0;        // Wann wir zuletzt einen erzwungenen WLAN-Reconnect versucht haben
   uint32_t downSince = 0;            // Seit wann das WLAN ununterbrochen getrennt ist (0 = gerade verbunden)
   bool wasConnected = true;          // Fuer den Uebergang "verbunden -> getrennt" unten
   for (;;) {                         // Endlosschleife
+    ArduinoOTA.handle();             // Prueft, ob gerade ein Firmware-Update ankommt (blockiert kurz waehrend des Flashens)
     wifiOk = (WiFi.status() == WL_CONNECTED);
 
     if (wifiOk) {
@@ -567,16 +575,12 @@ void uncheckAllTasks() {             // Alle Haken entfernen
   }
 }
 
-void updateStartButton() {           // Symbol und Sperre des Start-Buttons an den Zustand anpassen (nur Icon, kein Text)
+void updateStartButton() {           // Symbol des Start/Stop/Neustart-Buttons an den Zustand anpassen (nur Icon, kein Text)
   lv_obj_t* btn = lv_obj_get_parent(lblStart);          // Der Button ist der Elternteil des Labels
-  if (state == RUNNING) {                               // Waehrend der Countdown laeuft: Button gesperrt (kein Pausieren)
-    lv_label_set_text(lblStart, LV_SYMBOL_PAUSE);
-    lv_obj_add_state(btn, LV_STATE_DISABLED);
-  } else {
-    lv_obj_remove_state(btn, LV_STATE_DISABLED);
-    if (state == FINISHED) lv_label_set_text(lblStart, LV_SYMBOL_REFRESH);
-    else lv_label_set_text(lblStart, LV_SYMBOL_PLAY);
-  }
+  lv_obj_remove_state(btn, LV_STATE_DISABLED);          // Button ist jetzt in jedem Zustand bedienbar (kein Sperren mehr)
+  if (state == RUNNING) lv_label_set_text(lblStart, LV_SYMBOL_STOP);                   // Laeuft: Stop anbieten
+  else if (state == FINISHED || state == PAUSED) lv_label_set_text(lblStart, LV_SYMBOL_REFRESH);   // Abgelaufen oder gestoppt: Neustart anbieten
+  else lv_label_set_text(lblStart, LV_SYMBOL_PLAY);     // Steht (IDLE): Start anbieten
 }
 
 void resetAll() {                    // Countdown zurueck auf Anfang, Haken entfernen
@@ -589,11 +593,13 @@ void resetAll() {                    // Countdown zurueck auf Anfang, Haken entf
   sendProgress();                                       // Fortschritt zuruecksetzen, z.B. "0/5"
 }
 
-void onStart(lv_event_t* e) {        // Start gedrueckt (waehrend der Countdown laeuft, ist der Button gesperrt)
+void onStart(lv_event_t* e) {        // Start/Stop/Neustart-Button gedrueckt: Wirkung haengt vom aktuellen Zustand ab
   if (state == IDLE) {                                  // Steht: starten
     endTimeMs = millis() + remainingMs;
     state = RUNNING;
-  } else if (state == FINISHED) {                       // Abgelaufen: von vorne
+  } else if (state == RUNNING) {                        // Laeuft: jetzt wirklich abbrechen (kein Pausieren/Fortsetzen)
+    state = PAUSED;                                      // Zeigt ab jetzt das Neustart-Symbol, siehe updateStartButton()
+  } else if (state == FINISHED || state == PAUSED) {    // Abgelaufen oder manuell gestoppt: von vorne
     resetAll();
     return;
   }
@@ -700,7 +706,7 @@ void tickNet(lv_timer_t* t) {        // Wird jede Sekunde aufgerufen: Uhrzeit, W
     lv_label_set_text(idleTime, clk);
     if (timeOk) lv_label_set_text_fmt(idleDate, "%s\n%02d.%02d.%04d", dayNames[ti.tm_wday],
                                       ti.tm_mday, ti.tm_mon + 1, ti.tm_year + 1900);
-  } else if ((state == IDLE || state == FINISHED) && lv_display_get_inactive_time(NULL) > IDLE_MS) {
+  } else if ((state == IDLE || state == FINISHED || state == PAUSED) && lv_display_get_inactive_time(NULL) > IDLE_MS) {
     lv_label_set_text(idleTime, clk);                   // Nur wenn kein Countdown laeuft oder pausiert ist
     if (timeOk) lv_label_set_text_fmt(idleDate, "%s\n%02d.%02d.%04d", dayNames[ti.tm_wday],
                                       ti.tm_mday, ti.tm_mon + 1, ti.tm_year + 1900);

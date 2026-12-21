@@ -20,9 +20,10 @@ oder der Arduino-IDE gearbeitet hat.
 6. [secrets.h anlegen (WLAN- und MQTT-Zugangsdaten)](#6-secretsh-anlegen-wlan--und-mqtt-zugangsdaten)
 7. [Board in der Arduino-IDE einstellen](#7-board-in-der-arduino-ide-einstellen)
 8. [Hochladen (Flashen)](#8-hochladen-flashen)
-9. [Bedienung](#9-bedienung)
-10. [MQTT-Topics](#10-mqtt-topics)
-11. [Fehlerbehebung](#11-fehlerbehebung)
+9. [Spätere Updates übers Netzwerk (OTA)](#9-spätere-updates-übers-netzwerk-ota)
+10. [Bedienung](#10-bedienung)
+11. [MQTT-Topics](#11-mqtt-topics)
+12. [Fehlerbehebung](#12-fehlerbehebung)
 
 ---
 
@@ -142,6 +143,8 @@ const char* MQTT_TOPIC_START    = "ESP32wecker/gestartet";
 const char* MQTT_TOPIC_FAILED   = "ESP32wecker/nicht_geschafft";
 const char* MQTT_TOPIC_DONE     = "ESP32wecker/aufgaben_erledigt_anzahl";
 const char* MQTT_TOPIC_TOTAL    = "ESP32wecker/aufgaben_gesamt";
+
+const char* OTA_PASSWORT   = "EinSicheresPasswort";   // Schuetzt die Firmware-Updates uebers Netzwerk (siehe Schritt 9)
 ```
 
 > Falls kein MQTT-Broker verwendet werden soll: Die Werte trotzdem
@@ -167,7 +170,7 @@ const char* MQTT_TOPIC_TOTAL    = "ESP32wecker/aufgaben_gesamt";
 | Board | ESP32S3 Dev Module |
 | Flash Size | 16MB |
 | PSRAM | OPI PSRAM |
-| Partition Scheme | Huge APP (3MB No OTA/1MB SPIFFS) |
+| Partition Scheme | 16M Flash (3MB APP/9.9MB FATFS) (zwei App-Plätze, damit OTA-Updates möglich sind) |
 | USB CDC On Boot | Enabled |
 | Port | der COM-Port/die serielle Schnittstelle, an der das Board angeschlossen ist (erscheint nach Anstecken des USB-Kabels) |
 
@@ -192,7 +195,30 @@ const char* MQTT_TOPIC_TOTAL    = "ESP32wecker/aufgaben_gesamt";
 
 ---
 
-## 9) Bedienung
+## 9) Spätere Updates übers Netzwerk (OTA)
+
+Nach dem allerersten Hochladen per USB-Kabel (Schritt 8) kannst du neue
+Versionen des Programms **übers WLAN** aufspielen, ganz ohne Kabel:
+
+1. Gerät einmal normal per USB flashen und starten (verbindet sich dann
+   mit deinem WLAN, siehe `secrets.h`).
+2. In der Arduino-IDE auf die **Boardauswahl** klicken → **„Anderes Board
+   und Port auswählen…"** → im Reiter **„Port"** erscheint nach kurzer
+   Zeit ein Eintrag mit dem Namen **„esp32wecker"** (Netzwerk-Port statt
+   COM-Port). Diesen auswählen.
+3. Ganz normal auf **Hochladen** klicken wie sonst auch. Die IDE fragt
+   dabei nach dem **OTA-Passwort** (der Wert von `OTA_PASSWORT` aus
+   deiner `secrets.h`).
+4. Das Gerät spielt die neue Firmware im Hintergrund auf – das Display
+   reagiert währenddessen ein paar Sekunden lang nicht, das ist normal.
+
+> Taucht der Netzwerk-Port nicht auf? Gerät und PC müssen im **gleichen
+> WLAN** sein. Ein Neustart des Geräts (Strom kurz trennen) hilft oft,
+> falls der Port nicht sofort erscheint.
+
+---
+
+## 10) Bedienung
 
 - **Weckzeit** und **Wochentage** werden in den Einstellungen festgelegt
   und überstehen auch einen Stromausfall (im Flash gespeichert).
@@ -206,7 +232,7 @@ const char* MQTT_TOPIC_TOTAL    = "ESP32wecker/aufgaben_gesamt";
 
 ---
 
-## 10) MQTT-Topics
+## 11) MQTT-Topics
 
 | Topic (Variable in `secrets.h`) | Inhalt |
 |---|---|
@@ -219,7 +245,7 @@ const char* MQTT_TOPIC_TOTAL    = "ESP32wecker/aufgaben_gesamt";
 
 ---
 
-## 11) Fehlerbehebung
+## 12) Fehlerbehebung
 
 **"FQBN: esp32:esp32:esp32_family" beim Kompilieren**
 → Board-Einstellungen sind zurückgesetzt, siehe Tabelle in Schritt 7 neu
